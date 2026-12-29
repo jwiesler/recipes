@@ -2,6 +2,7 @@ FROM docker.io/rust:alpine AS builder
 RUN apk add musl-dev
 WORKDIR /src
 COPY . .
+ENV SQLX_OFFLINE=true
 RUN cargo build --release
 
 FROM docker.io/alpine

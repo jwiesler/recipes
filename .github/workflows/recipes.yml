@@ -9,6 +9,7 @@ concurrency:
 
 env:
   RUSTFLAGS: -D warnings
+  SQLX_OFFLINE: true
 
 jobs:
   lint:

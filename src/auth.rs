@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::ops::Deref;
-use std::path::PathBuf;
 use std::pin::Pin;
 
 use actix_identity::Identity;
@@ -10,14 +9,14 @@ use actix_session::Session;
 use actix_web::dev::Payload;
 use actix_web::{FromRequest, HttpMessage, HttpRequest, web};
 use serde::{Deserialize, Serialize};
-use tokio::fs::read_to_string;
+use sqlx::SqlitePool;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::spawn_blocking;
 use tracing::instrument;
 
 use crate::context::Context;
 use crate::error::Error;
-use crate::recipes::handle_io_error;
+use crate::recipes::handle_db_error;
 
 #[derive(Debug)]
 pub struct NoPermission(pub Option<String>);
@@ -98,27 +97,48 @@ where
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct User {
     password: String,
     locked: bool,
     version: u32,
 }
 
-struct Write(String);
+struct Write {
+    login: String,
+    user: User,
+}
 
-struct Io(PathBuf);
+struct Io(SqlitePool);
 
 impl Io {
-    fn prepare(users: &HashMap<String, User>) -> Write {
-        let content = serde_json::to_string(users).unwrap();
-        Write(content)
+    fn prepare(login: String, user: User) -> Write {
+        Write { login, user }
     }
 
-    async fn write(&mut self, write: &Write) -> Result<(), Error> {
-        tokio::fs::write(&self.0, &write.0)
-            .await
-            .map_err(|e| handle_io_error(&self.0, &e))
+    async fn write(
+        &mut self,
+        Write {
+            login,
+            user:
+                User {
+                    password,
+                    locked,
+                    version,
+                },
+        }: &Write,
+    ) -> Result<(), Error> {
+        sqlx::query!(
+            "INSERT INTO users (login, password, locked, version) VALUES ($1, $2, $3, $4)",
+            login,
+            password,
+            locked,
+            version
+        )
+        .execute(&self.0)
+        .await
+        .map(|_| ())
+        .map_err(handle_db_error)
     }
 }
 
@@ -144,14 +164,27 @@ pub struct Users {
 }
 
 impl Users {
-    pub async fn load(path: PathBuf) -> Users {
-        let text = read_to_string(&path)
+    pub async fn new(pool: SqlitePool) -> Users {
+        let rows = sqlx::query!("SELECT login, password, locked, version FROM users")
+            .fetch_all(&pool)
             .await
-            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
-        let users = serde_json::from_str(&text).unwrap();
+            .expect("Failed to get users from database");
+        let users = rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.login,
+                    User {
+                        password: row.password,
+                        locked: row.locked,
+                        version: row.version.try_into().expect("version must fit into u32"),
+                    },
+                )
+            })
+            .collect();
         Users {
             index: RwLock::new(users),
-            io: Mutex::new(Io(path)),
+            io: Mutex::new(Io(pool)),
         }
     }
 }
@@ -171,12 +204,14 @@ impl Users {
         match users.entry(login) {
             Entry::Occupied(_) => Err(Error::AlreadyExists),
             Entry::Vacant(e) => {
-                e.insert(User {
+                let user = User {
                     password: hash,
                     locked: true,
                     version: 0,
-                });
-                let write = Io::prepare(&users);
+                };
+                let id = e.key().clone();
+                let write = Io::prepare(id, user.clone());
+                e.insert(user.clone());
                 drop(users);
                 io.write(&write).await
             }
@@ -210,11 +245,11 @@ impl Users {
             let user = users.get_mut(&login).ok_or(Error::NotFound)?;
             user.version += 1;
             let version = user.version;
-            (Io::prepare(&users), version)
+            (Io::prepare(login, user.clone()), version)
         };
 
         io.write(&write).await?;
-        store_session_info(req, login, version);
+        store_session_info(req, write.login, version);
         Ok(())
     }
 
@@ -231,18 +266,35 @@ impl Users {
 
 #[cfg(test)]
 mod tests {
+
     use actix_web::cookie::Cookie;
     use actix_web::http::header::SET_COOKIE;
     use actix_web::http::{Method, StatusCode};
     use actix_web::test;
+    use sqlx::SqlitePool;
 
+    use super::Io;
+    use crate::auth::User;
     use crate::routes::tests::app;
     use crate::setup_tracing;
 
-    #[actix_web::test]
-    async fn test_auth_flow() {
+    #[sqlx::test]
+    async fn test_auth_flow(pool: SqlitePool) {
         setup_tracing();
-        let app = test::init_service(app().await).await;
+
+        let mut io = Io(pool.clone());
+        io.write(&Io::prepare(
+            "admin".into(),
+            User {
+                password: "$2b$12$fiOB4W76YQyTGzCr8eu6..1SRhxU1r38lD/acXwyUh5Vo0Oxz2ewm".into(),
+                locked: false,
+                version: 0,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let app = test::init_service(app(pool).await).await;
 
         let req = test::TestRequest::with_uri("/login")
             .method(Method::GET)

@@ -14,6 +14,7 @@ use actix_web::{App, Error, HttpResponse, HttpServer, middleware, web};
 use config::Environment;
 use notify::{RecursiveMode, Watcher};
 use serde::Deserialize;
+use sqlx::sqlite::SqlitePoolOptions;
 use tokio::sync::RwLock;
 use tracing::metadata::LevelFilter;
 use tracing::{Span, info};
@@ -86,9 +87,15 @@ async fn main() -> std::io::Result<()> {
         cookies_key,
     } = Config::load("Recipes.toml".into()).unwrap();
 
-    let recipes = Recipes::load_dir(Path::new("recipes")).await;
+    let url = std::env::var("DATABASE_URL").expect("set DATABASE_URL");
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to database");
+    let recipes = Recipes::new(pool.clone()).await;
     let templates = RwLock::new(Templates::load_directory(PathBuf::from("templates/")).await);
-    let users = Users::load(Path::new("users.json").into()).await;
+    let users = Users::new(pool).await;
     let context = Data::new(Context {
         templates,
         recipes,
