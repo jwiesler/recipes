@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO recipes (id, content) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET content=content",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "1f957ccc3f043c93d189e284967cbd1aaaeabc21f39c032613f6af95c958bd53"
+}

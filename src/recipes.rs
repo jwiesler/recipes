@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::{Path, PathBuf};
 
-use tokio::fs::{read_dir, read_to_string};
+use futures_util::stream::TryStreamExt;
+use sqlx::SqlitePool;
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use tracing::{error, warn};
 
@@ -10,56 +10,56 @@ use crate::error::Error;
 use crate::id::to_id_string;
 use crate::recipe::RawRecipe;
 
-pub fn handle_io_error(path: &Path, e: &std::io::Error) -> Error {
-    error!("Failed to write {path:?}: {e}");
+#[expect(clippy::needless_pass_by_value)]
+pub fn handle_db_error(e: sqlx::Error) -> Error {
+    error!("Database action failed: {e}");
     Error::Internal
 }
 
-struct RecipesIo(PathBuf);
+pub(crate) struct RecipesIo(SqlitePool);
 
-struct Write {
-    path: PathBuf,
+impl RecipesIo {
+    pub(crate) fn new(pool: SqlitePool) -> Self {
+        Self(pool)
+    }
+}
+
+pub(crate) struct Write {
+    id: String,
     content: String,
 }
 
-struct Delete {
-    path: PathBuf,
+pub(crate) struct Delete {
+    id: String,
 }
 
 impl RecipesIo {
-    async fn read(path: &Path) -> std::io::Result<RawRecipe> {
-        let text = read_to_string(path).await?;
-        let recipe = serde_json::from_str(&text).unwrap();
-        Ok(recipe)
-    }
-
-    fn path_of(&self, id: &str) -> PathBuf {
-        let mut path = self.0.join(id);
-        path.set_extension("json");
-        path
-    }
-
-    fn prepare_write(&self, id: &str, recipe: &RawRecipe) -> Write {
-        let path = self.path_of(id);
+    pub(crate) fn prepare_write(id: &str, recipe: &RawRecipe) -> Write {
         let content = serde_json::to_string(&recipe).unwrap();
-        Write { path, content }
+        Write {
+            id: id.to_owned(),
+            content,
+        }
     }
 
-    fn prepare_delete(&self, id: &str) -> Delete {
-        let path = self.path_of(id);
-        Delete { path }
+    pub(crate) fn prepare_delete(id: &str) -> Delete {
+        Delete { id: id.to_owned() }
     }
 
-    async fn write(&mut self, write: &Write) -> Result<(), Error> {
-        tokio::fs::write(&write.path, &write.content)
+    pub(crate) async fn write(&mut self, Write { id, content }: &Write) -> Result<(), Error> {
+        sqlx::query!(
+            "INSERT INTO recipes (id, content) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET content=content",
+            id,
+            content
+        ).execute(&self.0).await.map(|_| ()).map_err(handle_db_error)
+    }
+
+    pub(crate) async fn delete(&mut self, Delete { id }: &Delete) -> Result<(), Error> {
+        sqlx::query!("DELETE FROM recipes WHERE id = $1", id)
+            .execute(&self.0)
             .await
-            .map_err(|e| handle_io_error(&write.path, &e))
-    }
-
-    async fn delete(&mut self, delete: &Delete) -> Result<(), Error> {
-        tokio::fs::remove_file(&delete.path)
-            .await
-            .map_err(|e| handle_io_error(&delete.path, &e))
+            .map(|_| ())
+            .map_err(handle_db_error)
     }
 }
 
@@ -69,33 +69,28 @@ pub struct Recipes {
 }
 
 impl Recipes {
-    pub async fn load_dir(path: &Path) -> Recipes {
-        let mut t = read_dir(path)
-            .await
-            .unwrap_or_else(|e| panic!("Failed to list recipes dir: {e}"));
+    pub async fn new(pool: SqlitePool) -> Recipes {
+        let mut rows = sqlx::query!("SELECT id, content FROM recipes").fetch(&pool);
         let mut recipes = HashMap::new();
-        while let Some(t) = t
-            .next_entry()
+        while let Some(row) = rows
+            .try_next()
             .await
-            .unwrap_or_else(|e| panic!("Failed to list recipes dir: {e}"))
+            .unwrap_or_else(|e| panic!("Failed to read recipe from database: {e}"))
         {
-            let path = t.path();
-            let recipe = RecipesIo::read(&path)
-                .await
-                .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
+            let recipe: RawRecipe = serde_json::from_str(&row.content).unwrap();
             let id = to_id_string(&recipe.name);
-            if id != path.file_stem().unwrap().to_str().unwrap() {
-                let file_name = path.file_name().unwrap().to_str().unwrap();
+            if id != row.id {
                 warn!(
-                    "Recipe {:?} has a name {:?} that does not fit its id {id:?}",
-                    recipe.name, file_name
+                    "Recipe {:?} has database id {:?} that does not fit its id {id:?}",
+                    recipe.name, row.id
                 );
             }
             recipes.insert(id, recipe);
         }
+        drop(rows);
         Recipes {
             recipes: RwLock::new(recipes),
-            io: Mutex::new(RecipesIo(path.to_path_buf())),
+            io: Mutex::new(RecipesIo::new(pool)),
         }
     }
 
@@ -110,7 +105,7 @@ impl Recipes {
 
     pub async fn create(&self, id: String, recipe: RawRecipe) -> Result<(), Error> {
         let mut io = self.io.lock().await;
-        let write = io.prepare_write(&id, &recipe);
+        let write = RecipesIo::prepare_write(&id, &recipe);
         let mut recipes = self.recipes.write().await;
         match recipes.entry(id) {
             Entry::Occupied(_) => {
@@ -127,7 +122,7 @@ impl Recipes {
 
     pub async fn delete(&self, id: &str) -> Result<(), Error> {
         let mut io = self.io.lock().await;
-        let delete = io.prepare_delete(id);
+        let delete = RecipesIo::prepare_delete(id);
         let mut recipes = self.recipes.write().await;
         recipes.remove(id).ok_or(Error::NotFound)?;
         io.delete(&delete).await
@@ -135,8 +130,8 @@ impl Recipes {
 
     pub async fn replace(&self, id: &str, new_id: String, recipe: RawRecipe) -> Result<(), Error> {
         let mut io = self.io.lock().await;
-        let write = io.prepare_write(&new_id, &recipe);
-        let delete = io.prepare_delete(id);
+        let write = RecipesIo::prepare_write(&new_id, &recipe);
+        let delete = RecipesIo::prepare_delete(id);
         let mut recipes = self.recipes.write().await;
         match recipes.entry(new_id) {
             Entry::Occupied(mut e) => {
@@ -164,16 +159,14 @@ impl Recipes {
 mod tests {
     use std::collections::HashMap;
 
-    use tempfile::TempDir;
+    use sqlx::SqlitePool;
 
     use crate::recipe::{Ingredient, IngredientsSection, RawRecipe};
     use crate::recipes::Recipes;
 
-    #[tokio::test]
-    async fn test_read_write() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path();
-        let recipes = Recipes::load_dir(path).await;
+    #[sqlx::test]
+    async fn test_read_write(pool: SqlitePool) {
+        let recipes = Recipes::new(pool.clone()).await;
 
         assert_eq!(&*recipes.list().await, &HashMap::new());
 
@@ -208,7 +201,7 @@ mod tests {
         assert_eq!(recipes.recipes.read().await.get("test-1"), Some(&recipe));
 
         {
-            let recipes = Recipes::load_dir(path).await;
+            let recipes = Recipes::new(pool.clone()).await;
             assert_eq!(
                 &recipes
                     .list()
@@ -223,7 +216,7 @@ mod tests {
         recipes.delete("test-1").await.unwrap();
 
         {
-            let recipes = Recipes::load_dir(path).await;
+            let recipes = Recipes::new(pool.clone()).await;
             assert_eq!(&*recipes.list().await, &HashMap::new());
         }
     }

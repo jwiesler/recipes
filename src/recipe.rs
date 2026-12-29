@@ -23,7 +23,7 @@ pub struct IngredientsSection {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq, Default))]
 #[serde(rename_all = "PascalCase")]
 pub struct RawRecipe {
     pub name: String,

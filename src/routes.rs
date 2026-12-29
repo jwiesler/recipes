@@ -213,24 +213,26 @@ pub(crate) fn configure(c: &mut ServiceConfig) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use actix_web::body::MessageBody;
     use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
     use actix_web::web::Data;
     use actix_web::{App, Error, http::header::ContentType, test};
+    use sqlx::SqlitePool;
     use tokio::sync::RwLock;
 
     use crate::auth::Users;
     use crate::context::Context;
-    use crate::recipes::Recipes;
+    use crate::recipe::RawRecipe;
+    use crate::recipes::{Recipes, RecipesIo};
     use crate::templates::Templates;
 
     use super::configure;
 
-    pub(crate) async fn make_app_data() -> Data<Context> {
-        let recipes = Recipes::load_dir(Path::new("tests/recipes")).await;
-        let users = Users::load(Path::new("tests/users.json").into()).await;
+    pub(crate) async fn make_app_data(pool: SqlitePool) -> Data<Context> {
+        let recipes = Recipes::new(pool.clone()).await;
+        let users = Users::new(pool).await;
         let templates = RwLock::new(Templates::load_directory(PathBuf::from("templates/")).await);
         Data::new(Context {
             templates,
@@ -239,7 +241,9 @@ pub(crate) mod tests {
         })
     }
 
-    pub(crate) async fn app() -> App<
+    pub(crate) async fn app(
+        pool: SqlitePool,
+    ) -> App<
         impl ServiceFactory<
             ServiceRequest,
             Config = (),
@@ -249,16 +253,30 @@ pub(crate) mod tests {
         >,
     > {
         App::new()
-            .app_data(make_app_data().await)
+            .app_data(make_app_data(pool).await)
             .wrap(crate::middlewares::tracing())
             .wrap(crate::middlewares::identity())
             .wrap(crate::middlewares::session(&[0; 64]))
             .configure(configure)
     }
 
-    #[actix_web::test]
-    async fn test_home_page() {
-        let app = test::init_service(app().await).await;
+    pub(crate) async fn mock_db(pool: &SqlitePool) {
+        let mut io = RecipesIo::new(pool.clone());
+        let write = RecipesIo::prepare_write(
+            "test-1",
+            &RawRecipe {
+                name: "Test 1".into(),
+                description: String::new(),
+                ..Default::default()
+            },
+        );
+        io.write(&write).await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn test_home_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let app = test::init_service(app(pool).await).await;
         let req = test::TestRequest::with_uri("/")
             .insert_header(ContentType::plaintext())
             .to_request();
@@ -266,9 +284,10 @@ pub(crate) mod tests {
         assert!(resp.status().is_success());
     }
 
-    #[actix_web::test]
-    async fn test_home_login() {
-        let app = test::init_service(app().await).await;
+    #[sqlx::test]
+    async fn test_home_login(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let app = test::init_service(app(pool).await).await;
         let req = test::TestRequest::with_uri("/login")
             .insert_header(ContentType::plaintext())
             .to_request();
@@ -276,9 +295,10 @@ pub(crate) mod tests {
         assert!(resp.status().is_success());
     }
 
-    #[actix_web::test]
-    async fn test_create_page() {
-        let app = test::init_service(app().await).await;
+    #[sqlx::test]
+    async fn test_create_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let app = test::init_service(app(pool).await).await;
         let req = test::TestRequest::with_uri("/create")
             .insert_header(ContentType::plaintext())
             .to_request();
@@ -286,9 +306,10 @@ pub(crate) mod tests {
         assert!(resp.status().is_success());
     }
 
-    #[actix_web::test]
-    async fn test_recipe_page() {
-        let app = test::init_service(app().await).await;
+    #[sqlx::test]
+    async fn test_recipe_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let app = test::init_service(app(pool).await).await;
         let req = test::TestRequest::with_uri("/recipe/test-1")
             .insert_header(ContentType::plaintext())
             .to_request();
@@ -296,9 +317,10 @@ pub(crate) mod tests {
         assert!(resp.status().is_success());
     }
 
-    #[actix_web::test]
-    async fn test_edit_page() {
-        let app = test::init_service(app().await).await;
+    #[sqlx::test]
+    async fn test_edit_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let app = test::init_service(app(pool).await).await;
         let req = test::TestRequest::with_uri("/edit/test-1")
             .insert_header(ContentType::plaintext())
             .to_request();
