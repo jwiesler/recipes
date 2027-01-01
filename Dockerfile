@@ -7,10 +7,12 @@ RUN cargo build --release
 
 FROM docker.io/alpine
 COPY --from=builder /src/target/release/recipes /usr/local/bin/recipes
-COPY templates /templates
-COPY static /static
+COPY templates /app/templates
+COPY static /app/static
 
+RUN chown 2000:2000 /app
 USER 2000:2000
+WORKDIR /app
 EXPOSE 4200
 
 ENTRYPOINT [ "/usr/local/bin/recipes" ]
