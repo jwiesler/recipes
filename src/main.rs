@@ -12,7 +12,7 @@ use actix_web::dev::{ServiceRequest, ServiceResponse};
 use actix_web::web::Data;
 use actix_web::{App, Error, HttpResponse, HttpServer, middleware, web};
 use config::Environment;
-use notify::{RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Deserialize;
 use sqlx::sqlite::SqlitePoolOptions;
 use tokio::sync::RwLock;
@@ -105,13 +105,20 @@ async fn main() -> std::io::Result<()> {
     let _watcher = {
         let (rx, mut tx) = tokio::sync::watch::channel(());
 
-        let mut watcher = notify::recommended_watcher(move |res| match res {
-            Ok(_) => {
-                let _ = rx.send(());
-            }
-            Err(e) => info!("watch error: {:?}", e),
-        })
-        .unwrap();
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+                Ok(e) => {
+                    let is_interesting = matches!(
+                        e.kind,
+                        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
+                    );
+                    if is_interesting {
+                        let _ = rx.send(());
+                    }
+                }
+                Err(e) => info!("watch error: {:?}", e),
+            })
+            .unwrap();
 
         watcher
             .watch(Path::new("templates"), RecursiveMode::Recursive)
