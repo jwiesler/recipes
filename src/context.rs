@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tokio::sync::RwLock;
 
 use crate::auth::Users;
@@ -9,3 +11,6 @@ pub struct Context {
     pub recipes: Recipes,
     pub users: Users,
 }
+
+#[derive(Clone)]
+pub struct AppState(pub Arc<Context>);

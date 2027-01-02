@@ -1,7 +1,7 @@
 use std::fmt::{Display, Formatter};
 
-use actix_web::ResponseError;
-use actix_web::http::StatusCode;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
 #[derive(Debug)]
 pub enum Error {
@@ -29,9 +29,9 @@ impl Display for Error {
     }
 }
 
-impl ResponseError for Error {
-    fn status_code(&self) -> StatusCode {
-        match self {
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let status = match self {
             Error::NotFound => StatusCode::NOT_FOUND,
             Error::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -39,6 +39,7 @@ impl ResponseError for Error {
             | Error::AlreadyExists
             | Error::UserNameTooShort
             | Error::PasswordTooShort => StatusCode::BAD_REQUEST,
-        }
+        };
+        (status, self.to_string()).into_response()
     }
 }

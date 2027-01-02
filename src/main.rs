@@ -4,56 +4,42 @@
 #![allow(clippy::module_name_repetitions)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use actix_files::Files;
-use actix_web::body::MessageBody;
-use actix_web::dev::{ServiceRequest, ServiceResponse};
-use actix_web::web::Data;
-use actix_web::{App, Error, HttpResponse, HttpServer, middleware, web};
+use axum::Router;
 use config::Environment;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Deserialize;
 use sqlx::sqlite::SqlitePoolOptions;
+use tokio::net::TcpListener;
 use tokio::sync::RwLock;
+use tower_http::compression::CompressionLayer;
+use tower_http::services::ServeDir;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::metadata::LevelFilter;
-use tracing::{Span, info};
-use tracing_actix_web::{DefaultRootSpanBuilder, RootSpanBuilder};
+use tracing::{Level, info};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::format::FmtSpan;
 
 use crate::auth::Users;
-use crate::context::Context;
+use crate::context::{AppState, Context};
 use crate::recipes::Recipes;
+use crate::sessions::session_layer;
 use crate::templates::Templates;
 
 mod auth;
 mod context;
 mod error;
 mod id;
-mod middlewares;
 mod recipe;
 mod recipes;
 mod routes;
+mod sessions;
 mod templates;
 mod unit;
 
-#[derive(Default)]
-pub(crate) struct DomainRootSpanBuilder;
-
-impl RootSpanBuilder for DomainRootSpanBuilder {
-    fn on_request_start(request: &ServiceRequest) -> Span {
-        tracing_actix_web::root_span!(request)
-    }
-
-    fn on_request_end<B: MessageBody>(span: Span, outcome: &Result<ServiceResponse<B>, Error>) {
-        DefaultRootSpanBuilder::on_request_end(span, outcome);
-    }
-}
-
 pub(crate) fn setup_tracing() {
     tracing_subscriber::fmt()
-        .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
         .with_env_filter(
             EnvFilter::builder()
                 .with_default_directive(LevelFilter::INFO.into())
@@ -66,6 +52,7 @@ pub(crate) fn setup_tracing() {
 struct Config {
     address: String,
     cookies_key: String,
+    database_url: String,
 }
 
 impl Config {
@@ -79,28 +66,28 @@ impl Config {
     }
 }
 
-#[actix_web::main]
+#[tokio::main]
 async fn main() -> std::io::Result<()> {
     setup_tracing();
     let Config {
         address,
         cookies_key,
+        database_url,
     } = Config::load("Recipes.toml".into()).unwrap();
 
-    let url = std::env::var("DATABASE_URL").expect("set DATABASE_URL");
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect(&url)
+        .connect(&database_url)
         .await
         .expect("connect to database");
     let recipes = Recipes::new(pool.clone()).await;
     let templates = RwLock::new(Templates::load_directory(PathBuf::from("templates/")).await);
     let users = Users::new(pool).await;
-    let context = Data::new(Context {
+    let context: AppState = AppState(Arc::new(Context {
         templates,
         recipes,
         users,
-    });
+    }));
 
     let _watcher = {
         let (rx, mut tx) = tokio::sync::watch::channel(());
@@ -124,36 +111,34 @@ async fn main() -> std::io::Result<()> {
             .watch(Path::new("templates"), RecursiveMode::Recursive)
             .unwrap();
 
-        let context = (*context).clone();
+        let context = context.clone();
         tokio::spawn(async move {
             while let Ok(()) = tx.changed().await {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 tx.mark_unchanged();
                 info!("Reloading templates");
                 let templates = Templates::load_directory(PathBuf::from("templates/")).await;
-                *context.templates.write().await = templates;
+                *context.0.templates.write().await = templates;
             }
         });
 
         watcher
     };
 
-    let server = HttpServer::new(move || {
-        let cookies_middleware = middlewares::identity();
-        let session_middleware = middlewares::session(cookies_key.as_bytes());
-        App::new()
-            .app_data(context.clone())
-            .wrap(middlewares::tracing())
-            .wrap(middleware::Compress::default())
-            .wrap(cookies_middleware)
-            .wrap(session_middleware)
-            .service(Files::new("/static", "./static"))
-            .configure(routes::configure)
-            .default_service(web::to(HttpResponse::NotFound))
-    });
+    let app = Router::new()
+        .nest_service("/static", ServeDir::new("./static"))
+        .merge(routes::router())
+        .fallback(|| async { (axum::http::StatusCode::NOT_FOUND, "not-found") })
+        .layer(session_layer(cookies_key.as_bytes()))
+        .layer(CompressionLayer::new())
+        .layer(
+            TraceLayer::new_for_http()
+                .on_response(DefaultOnResponse::new().level(Level::INFO))
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO)),
+        )
+        .with_state(context);
 
     info!("Connecting to {}", address);
-    let server = server.bind(address)?;
-
-    server.run().await
+    let listener = TcpListener::bind(&address).await?;
+    axum::serve(listener, app).await
 }
