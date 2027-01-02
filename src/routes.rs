@@ -261,7 +261,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn mock_db(pool: &SqlitePool) {
-        let mut io = RecipesIo::new(pool.clone());
+        let io = RecipesIo::new(pool.clone());
         let write = RecipesIo::prepare_write(
             "test-1",
             &RawRecipe {

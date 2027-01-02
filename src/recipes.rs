@@ -29,10 +29,6 @@ pub(crate) struct Write {
     content: String,
 }
 
-pub(crate) struct Delete {
-    id: String,
-}
-
 impl RecipesIo {
     pub(crate) fn prepare_write(id: &str, recipe: &RawRecipe) -> Write {
         let content = serde_json::to_string(&recipe).unwrap();
@@ -42,11 +38,7 @@ impl RecipesIo {
         }
     }
 
-    pub(crate) fn prepare_delete(id: &str) -> Delete {
-        Delete { id: id.to_owned() }
-    }
-
-    pub(crate) async fn write(&mut self, Write { id, content }: &Write) -> Result<(), Error> {
+    pub(crate) async fn write(&self, Write { id, content }: &Write) -> Result<(), Error> {
         sqlx::query!(
             "INSERT INTO recipes (id, content) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET content=content",
             id,
@@ -54,23 +46,16 @@ impl RecipesIo {
         ).execute(&self.0).await.map(|_| ()).map_err(handle_db_error)
     }
 
-    pub(crate) async fn delete(&mut self, Delete { id }: &Delete) -> Result<(), Error> {
+    pub(crate) async fn delete(&self, id: &str) -> Result<(), Error> {
         sqlx::query!("DELETE FROM recipes WHERE id = $1", id)
             .execute(&self.0)
             .await
             .map(|_| ())
             .map_err(handle_db_error)
     }
-}
 
-pub struct Recipes {
-    recipes: RwLock<HashMap<String, RawRecipe>>,
-    io: Mutex<RecipesIo>,
-}
-
-impl Recipes {
-    pub async fn new(pool: SqlitePool) -> Recipes {
-        let mut rows = sqlx::query!("SELECT id, content FROM recipes").fetch(&pool);
+    pub(crate) async fn all(&self) -> Result<HashMap<String, RawRecipe>, Error> {
+        let mut rows = sqlx::query!("SELECT id, content FROM recipes").fetch(&self.0);
         let mut recipes = HashMap::new();
         while let Some(row) = rows
             .try_next()
@@ -87,10 +72,22 @@ impl Recipes {
             }
             recipes.insert(id, recipe);
         }
-        drop(rows);
+        Ok(recipes)
+    }
+}
+
+pub struct Recipes {
+    recipes: RwLock<HashMap<String, RawRecipe>>,
+    io: Mutex<RecipesIo>,
+}
+
+impl Recipes {
+    pub async fn new(pool: SqlitePool) -> Recipes {
+        let io = RecipesIo::new(pool);
+        let recipes = io.all().await.expect("load all recipes");
         Recipes {
             recipes: RwLock::new(recipes),
-            io: Mutex::new(RecipesIo::new(pool)),
+            io: Mutex::new(io),
         }
     }
 
@@ -104,34 +101,30 @@ impl Recipes {
     }
 
     pub async fn create(&self, id: String, recipe: RawRecipe) -> Result<(), Error> {
-        let mut io = self.io.lock().await;
+        let io = self.io.lock().await;
         let write = RecipesIo::prepare_write(&id, &recipe);
         let mut recipes = self.recipes.write().await;
         match recipes.entry(id) {
-            Entry::Occupied(_) => {
-                return Err(Error::AlreadyExists);
-            }
+            Entry::Occupied(_) => Err(Error::AlreadyExists),
             Entry::Vacant(e) => {
                 e.insert(recipe);
                 drop(recipes);
                 io.write(&write).await?;
+                Ok(())
             }
         }
-        Ok(())
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), Error> {
-        let mut io = self.io.lock().await;
-        let delete = RecipesIo::prepare_delete(id);
+        let io = self.io.lock().await;
         let mut recipes = self.recipes.write().await;
         recipes.remove(id).ok_or(Error::NotFound)?;
-        io.delete(&delete).await
+        io.delete(id).await
     }
 
     pub async fn replace(&self, id: &str, new_id: String, recipe: RawRecipe) -> Result<(), Error> {
-        let mut io = self.io.lock().await;
+        let io = self.io.lock().await;
         let write = RecipesIo::prepare_write(&new_id, &recipe);
-        let delete = RecipesIo::prepare_delete(id);
         let mut recipes = self.recipes.write().await;
         match recipes.entry(new_id) {
             Entry::Occupied(mut e) => {
@@ -148,7 +141,7 @@ impl Recipes {
                 recipes.remove(id);
                 drop(recipes);
                 io.write(&write).await?;
-                io.delete(&delete).await?;
+                io.delete(id).await?;
             }
         }
         Ok(())
