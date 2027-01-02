@@ -59,7 +59,7 @@ impl Config {
     fn load(path: PathBuf) -> Result<Config, config::ConfigError> {
         let config = config::Config::builder()
             .add_source(config::File::from(path))
-            .add_source(Environment::with_prefix("RECIPES"))
+            .add_source(Environment::default())
             .build()?;
 
         config.try_deserialize()
