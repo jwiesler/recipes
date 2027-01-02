@@ -8,8 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::FromRef;
-use axum_extra::extract::cookie::Key;
 use config::Environment;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -18,15 +16,15 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
-use tower_http::trace::TraceLayer;
-use tracing::info;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::metadata::LevelFilter;
+use tracing::{Level, info};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::format::FmtSpan;
 
 use crate::auth::Users;
 use crate::context::{AppState, Context};
 use crate::recipes::Recipes;
+use crate::sessions::session_layer;
 use crate::templates::Templates;
 
 mod auth;
@@ -36,12 +34,12 @@ mod id;
 mod recipe;
 mod recipes;
 mod routes;
+mod sessions;
 mod templates;
 mod unit;
 
 pub(crate) fn setup_tracing() {
     tracing_subscriber::fmt()
-        .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
         .with_env_filter(
             EnvFilter::builder()
                 .with_default_directive(LevelFilter::INFO.into())
@@ -54,6 +52,7 @@ pub(crate) fn setup_tracing() {
 struct Config {
     address: String,
     cookies_key: String,
+    database_url: String,
 }
 
 impl Config {
@@ -67,24 +66,18 @@ impl Config {
     }
 }
 
-impl FromRef<AppState> for Key {
-    fn from_ref(state: &AppState) -> Self {
-        state.0.cookie_key.clone()
-    }
-}
-
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     setup_tracing();
     let Config {
         address,
         cookies_key,
+        database_url,
     } = Config::load("Recipes.toml".into()).unwrap();
 
-    let url = std::env::var("DATABASE_URL").expect("set DATABASE_URL");
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect(&url)
+        .connect(&database_url)
         .await
         .expect("connect to database");
     let recipes = Recipes::new(pool.clone()).await;
@@ -94,7 +87,6 @@ async fn main() -> std::io::Result<()> {
         templates,
         recipes,
         users,
-        cookie_key: Key::from(cookies_key.as_bytes()),
     }));
 
     let _watcher = {
@@ -137,8 +129,13 @@ async fn main() -> std::io::Result<()> {
         .nest_service("/static", ServeDir::new("./static"))
         .merge(routes::router())
         .fallback(|| async { (axum::http::StatusCode::NOT_FOUND, "not-found") })
+        .layer(session_layer(cookies_key.as_bytes()))
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http()
+                .on_response(DefaultOnResponse::new().level(Level::INFO))
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO)),
+        )
         .with_state(context);
 
     info!("Connecting to {}", address);

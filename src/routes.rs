@@ -5,13 +5,15 @@ use axum::extract::{Path, State};
 use axum::response::{Html, Redirect};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use axum_extra::extract::cookie::PrivateCookieJar;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tera::context;
+use tower_sessions::Session;
 use tracing::instrument;
 
-use crate::auth::{self, Authenticated, NoPermission, WritePermission};
+use crate::auth::{
+    Authenticated, NoPermission, SESSION_TOKEN_VERSION_KEY, SESSION_USER_KEY, WritePermission,
+};
 use crate::context::AppState;
 use crate::error::Error;
 use crate::id::to_id_string;
@@ -182,26 +184,37 @@ async fn register(
     Ok(Redirect::to("/"))
 }
 
-#[instrument(skip(ctx, jar, password))]
+#[instrument(skip(ctx, session, password))]
 async fn login(
     State(AppState(ctx)): State<AppState>,
-    jar: PrivateCookieJar,
+    session: Session,
     Form(LoginForm { user, password }): Form<LoginForm>,
-) -> Result<(PrivateCookieJar, Redirect), Error> {
+) -> Result<Redirect, Error> {
     let (login, version) = ctx.users.login(user, password).await?;
-    let jar = auth::apply_session(jar, login, version);
-    Ok((jar, Redirect::to("/")))
+    session.cycle_id().await.map_err(|_| Error::Internal)?;
+    session
+        .insert(SESSION_USER_KEY, login)
+        .await
+        .map_err(|_| Error::Internal)?;
+    session
+        .insert(SESSION_TOKEN_VERSION_KEY, version)
+        .await
+        .map_err(|_| Error::Internal)?;
+    Ok(Redirect::to("/"))
 }
 
-#[instrument(skip(ctx, jar))]
+#[instrument(skip(ctx, session))]
 async fn invalidate_sessions(
     State(AppState(ctx)): State<AppState>,
-    jar: PrivateCookieJar,
+    session: Session,
     u: Authenticated<WritePermission>,
-) -> Result<(PrivateCookieJar, Redirect), Error> {
+) -> Result<Redirect, Error> {
     let version = ctx.users.invalidate_sessions(u.0.0.clone()).await?;
-    let jar = auth::apply_session(jar, u.0.0, version);
-    Ok((jar, Redirect::to("/")))
+    session
+        .insert(SESSION_TOKEN_VERSION_KEY, version)
+        .await
+        .map_err(|_| Error::Internal)?;
+    Ok(Redirect::to("/"))
 }
 
 pub fn router() -> Router<AppState> {
@@ -225,7 +238,6 @@ pub(crate) mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Method, Request};
-    use axum_extra::extract::cookie::Key;
     use sqlx::SqlitePool;
     use tokio::sync::RwLock;
     use tower::ServiceExt;
@@ -234,6 +246,7 @@ pub(crate) mod tests {
     use crate::context::{AppState, Context};
     use crate::recipe::RawRecipe;
     use crate::recipes::{Recipes, RecipesIo};
+    use crate::sessions::session_layer;
     use crate::templates::Templates;
 
     use super::router;
@@ -246,12 +259,13 @@ pub(crate) mod tests {
             templates,
             recipes,
             users,
-            cookie_key: Key::from(&[0; 64]),
         }))
     }
 
     pub(crate) async fn app(pool: SqlitePool) -> Router {
-        router().with_state(make_app_state(pool).await)
+        router()
+            .layer(session_layer(&[0; 64]))
+            .with_state(make_app_state(pool).await)
     }
 
     async fn get_page(app: &mut Router, uri: &str) {

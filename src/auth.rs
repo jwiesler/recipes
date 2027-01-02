@@ -3,17 +3,19 @@ use std::collections::hash_map::Entry;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum_extra::extract::cookie::{Cookie, PrivateCookieJar};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::spawn_blocking;
+use tower_sessions::Session;
 use tracing::instrument;
 
 use crate::context::AppState;
 use crate::error::Error;
 use crate::recipes::handle_db_error;
+
+pub const SESSION_USER_KEY: &str = "user";
+pub const SESSION_TOKEN_VERSION_KEY: &str = "token_version";
 
 #[derive(Debug)]
 pub struct NoPermission(pub Option<String>);
@@ -39,51 +41,19 @@ impl PermissionCheck for WritePermission {
 #[derive(Debug)]
 pub struct Authenticated<P = NoPermission>(pub P);
 
-const SESSION_COOKIE: &str = "recipes-session";
-const SESSION_DURATION: Duration = Duration::days(30);
-
-#[derive(Debug, Serialize, Deserialize)]
-struct SessionPayload {
-    u: String,
-    v: u32,
-}
-
-fn read_session(jar: &PrivateCookieJar) -> Option<SessionPayload> {
-    let cookie = jar.get(SESSION_COOKIE)?;
-    serde_json::from_str(cookie.value()).ok()
-}
-
-fn session_cookie(payload: &SessionPayload) -> Cookie<'static> {
-    let value = serde_json::to_string(payload).expect("serialize session");
-    let mut cookie = Cookie::new(SESSION_COOKIE, value);
-    cookie.set_path("/");
-    cookie.set_http_only(true);
-    cookie.set_secure(true);
-    cookie.set_same_site(::cookie::SameSite::Strict);
-    cookie.set_max_age(SESSION_DURATION);
-    cookie
-}
-
-pub fn apply_session(
-    jar: PrivateCookieJar,
-    user_id: String,
-    token_version: u32,
-) -> PrivateCookieJar {
-    let payload = SessionPayload {
-        u: user_id,
-        v: token_version,
-    };
-    jar.add(session_cookie(&payload))
-}
-
-async fn user_from_jar(jar: &PrivateCookieJar, state: &AppState) -> Option<String> {
-    let payload = read_session(jar)?;
+async fn user_from_session(session: &Session, state: &AppState) -> Option<String> {
+    let login: String = session.get(SESSION_USER_KEY).await.ok().flatten()?;
+    let token_version: u32 = session
+        .get(SESSION_TOKEN_VERSION_KEY)
+        .await
+        .ok()
+        .flatten()?;
     state
         .0
         .users
-        .check_authenticated(&payload.u, payload.v)
+        .check_authenticated(&login, token_version)
         .await
-        .map(|()| payload.u)
+        .map(|()| login)
         .ok()
 }
 
@@ -97,8 +67,10 @@ where
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let jar = PrivateCookieJar::from_headers(&parts.headers, state.0.cookie_key.clone());
-        let user = user_from_jar(&jar, state).await;
+        let session = Session::from_request_parts(parts, state)
+            .await
+            .map_err(|_| Error::Unauthorized)?;
+        let user = user_from_session(&session, state).await;
         T::from_user(user)
             .map(Authenticated)
             .ok_or(Error::Unauthorized)
@@ -137,7 +109,7 @@ impl Io {
         }: &Write,
     ) -> Result<(), Error> {
         sqlx::query!(
-            "INSERT INTO users (login, password, locked, version) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO users (login, password, locked, version) VALUES ($1, $2, $3, $4) ON CONFLICT (login) DO UPDATE SET password=password, locked=locked, version=version",
             login,
             password,
             locked,
@@ -229,15 +201,26 @@ impl Users {
     /// Returns token version on successful login.
     #[instrument(skip(self, password), err)]
     pub async fn login(&self, login: String, password: String) -> Result<(String, u32), Error> {
-        let users = self.index.read().await;
-        let (hash, version) = users
+        let r = self
+            .index
+            .read()
+            .await
             .get(&login)
             .filter(|u| !u.locked)
-            .map(|u| (u.password.clone(), u.version))
-            .ok_or(Error::Unauthorized)?;
-        let valid = bcrypt_verify(password, hash).await;
-        valid.then_some(()).ok_or(Error::Unauthorized)?;
-        Ok((login, version))
+            .map(|u| (u.password.clone(), u.version));
+        if let Some((hash, version)) = r {
+            let valid = bcrypt_verify(password, hash).await;
+            valid.then_some(()).ok_or(Error::Unauthorized)?;
+            Ok((login, version))
+        } else {
+            // Do some dummy work to prevent timing attacks
+            let _ = bcrypt_verify(
+                "",
+                "$2b$12$fiOB4W76YQyTGzCr8eu6..1SRhxU1r38lD/acXwyUh5Vo0Oxz2ewm".to_owned(),
+            )
+            .await;
+            Err(Error::Unauthorized)
+        }
     }
 
     #[instrument(skip(self), err)]
@@ -335,5 +318,85 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let body = std::str::from_utf8(&body).unwrap();
         assert!(body.contains("admin"));
+    }
+
+    fn login_request(cookie: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .uri("/login")
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        builder
+            .body(Body::from("user=admin&password=adminadmin"))
+            .unwrap()
+    }
+
+    async fn login_page_user(app: &axum::Router, cookie: &str) -> bool {
+        let req = Request::builder()
+            .uri("/login")
+            .method(Method::GET)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        std::str::from_utf8(&body).unwrap().contains("admin")
+    }
+
+    fn cookie_pair(resp: &axum::response::Response) -> String {
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .expect("expecting set cookie header")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[sqlx::test]
+    async fn test_invalidate_sessions(pool: SqlitePool) {
+        setup_tracing();
+
+        let mut io = Io(pool.clone());
+        io.write(&Io::prepare(
+            "admin".into(),
+            User {
+                password: "$2b$12$fiOB4W76YQyTGzCr8eu6..1SRhxU1r38lD/acXwyUh5Vo0Oxz2ewm".into(),
+                locked: false,
+                version: 0,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let app = app(pool).await;
+
+        let resp = app.clone().oneshot(login_request(None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let old_cookie = cookie_pair(&resp);
+
+        let resp = app.clone().oneshot(login_request(None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let current_cookie = cookie_pair(&resp);
+        assert_ne!(old_cookie, current_cookie);
+
+        let req = Request::builder()
+            .uri("/invalidate-sessions")
+            .method(Method::POST)
+            .header(header::COOKIE, &current_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let refreshed_cookie = cookie_pair(&resp);
+
+        assert!(!login_page_user(&app, &old_cookie).await);
+        assert!(!login_page_user(&app, &current_cookie).await);
+        assert!(login_page_user(&app, &refreshed_cookie).await);
     }
 }

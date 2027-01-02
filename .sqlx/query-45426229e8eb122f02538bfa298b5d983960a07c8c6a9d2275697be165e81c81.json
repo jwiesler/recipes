@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO users (login, password, locked, version) VALUES ($1, $2, $3, $4) ON CONFLICT (login) DO UPDATE SET password=password, locked=locked, version=version",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "45426229e8eb122f02538bfa298b5d983960a07c8c6a9d2275697be165e81c81"
+}
