@@ -265,3 +265,75 @@ impl Users {
             .ok_or(Error::Unauthorized)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, StatusCode, header};
+    use sqlx::SqlitePool;
+    use tower::ServiceExt;
+
+    use super::Io;
+    use crate::auth::User;
+    use crate::routes::tests::app;
+    use crate::setup_tracing;
+
+    #[sqlx::test]
+    async fn test_auth_flow(pool: SqlitePool) {
+        setup_tracing();
+
+        let mut io = Io(pool.clone());
+        io.write(&Io::prepare(
+            "admin".into(),
+            User {
+                password: "$2b$12$fiOB4W76YQyTGzCr8eu6..1SRhxU1r38lD/acXwyUh5Vo0Oxz2ewm".into(),
+                locked: false,
+                version: 0,
+            },
+        ))
+        .await
+        .unwrap();
+
+        let app = app(pool).await;
+
+        let req = Request::builder()
+            .uri("/login")
+            .method(Method::GET)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(!body.contains("admin"));
+
+        let req = Request::builder()
+            .uri("/login")
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("user=admin&password=adminadmin"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("expecting set cookie header")
+            .to_str()
+            .unwrap();
+        let cookie_pair = set_cookie.split(';').next().unwrap();
+
+        let req = Request::builder()
+            .uri("/login")
+            .method(Method::GET)
+            .header(header::COOKIE, cookie_pair)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("admin"));
+    }
+}

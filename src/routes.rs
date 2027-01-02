@@ -216,3 +216,103 @@ pub fn router() -> Router<AppState> {
         .route("/login", post(login))
         .route("/invalidate-sessions", post(invalidate_sessions))
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use axum_extra::extract::cookie::Key;
+    use sqlx::SqlitePool;
+    use tokio::sync::RwLock;
+    use tower::ServiceExt;
+
+    use crate::auth::Users;
+    use crate::context::{AppState, Context};
+    use crate::recipe::RawRecipe;
+    use crate::recipes::{Recipes, RecipesIo};
+    use crate::templates::Templates;
+
+    use super::router;
+
+    pub(crate) async fn make_app_state(pool: SqlitePool) -> AppState {
+        let recipes = Recipes::new(pool.clone()).await;
+        let users = Users::new(pool).await;
+        let templates = RwLock::new(Templates::load_directory(PathBuf::from("templates/")).await);
+        AppState(Arc::new(Context {
+            templates,
+            recipes,
+            users,
+            cookie_key: Key::from(&[0; 64]),
+        }))
+    }
+
+    pub(crate) async fn app(pool: SqlitePool) -> Router {
+        router().with_state(make_app_state(pool).await)
+    }
+
+    async fn get_page(app: &mut Router, uri: &str) {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert!(
+            resp.status().is_success(),
+            "GET {uri} failed: {}",
+            resp.status()
+        );
+    }
+
+    pub(crate) async fn mock_db(pool: &SqlitePool) {
+        let io = RecipesIo::new(pool.clone());
+        let write = RecipesIo::prepare_write(
+            "test-1",
+            &RawRecipe {
+                name: "Test 1".into(),
+                description: String::new(),
+                ..Default::default()
+            },
+        );
+        io.write(&write).await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn test_home_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let mut app = app(pool).await;
+        get_page(&mut app, "/").await;
+    }
+
+    #[sqlx::test]
+    async fn test_home_login(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let mut app = app(pool).await;
+        get_page(&mut app, "/login").await;
+    }
+
+    #[sqlx::test]
+    async fn test_create_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let mut app = app(pool).await;
+        get_page(&mut app, "/create").await;
+    }
+
+    #[sqlx::test]
+    async fn test_recipe_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let mut app = app(pool).await;
+        get_page(&mut app, "/recipe/test-1").await;
+    }
+
+    #[sqlx::test]
+    async fn test_edit_page(pool: SqlitePool) {
+        mock_db(&pool).await;
+        let mut app = app(pool).await;
+        get_page(&mut app, "/edit/test-1").await;
+    }
+}
