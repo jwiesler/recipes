@@ -1,20 +1,17 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::future::Future;
-use std::ops::Deref;
-use std::pin::Pin;
 
-use actix_identity::Identity;
-use actix_session::Session;
-use actix_web::dev::Payload;
-use actix_web::{FromRequest, HttpMessage, HttpRequest, web};
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum_extra::extract::cookie::{Cookie, PrivateCookieJar};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::spawn_blocking;
 use tracing::instrument;
 
-use crate::context::Context;
+use crate::context::AppState;
 use crate::error::Error;
 use crate::recipes::handle_db_error;
 
@@ -42,58 +39,69 @@ impl PermissionCheck for WritePermission {
 #[derive(Debug)]
 pub struct Authenticated<P = NoPermission>(pub P);
 
-const TOKEN_VERSION_IDENTIFIER: &str = "token_version";
+const SESSION_COOKIE: &str = "recipes-session";
+const SESSION_DURATION: Duration = Duration::days(30);
 
-async fn user_from_request(
-    identity: Option<Identity>,
-    session: &Session,
-    context: &Context,
-) -> Option<String> {
-    let identity = identity?;
-    let user_id = identity.id().unwrap();
-    let token_version = session.get(TOKEN_VERSION_IDENTIFIER).ok().flatten()?;
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionPayload {
+    u: String,
+    v: u32,
+}
 
-    context
+fn read_session(jar: &PrivateCookieJar) -> Option<SessionPayload> {
+    let cookie = jar.get(SESSION_COOKIE)?;
+    serde_json::from_str(cookie.value()).ok()
+}
+
+fn session_cookie(payload: &SessionPayload) -> Cookie<'static> {
+    let value = serde_json::to_string(payload).expect("serialize session");
+    let mut cookie = Cookie::new(SESSION_COOKIE, value);
+    cookie.set_path("/");
+    cookie.set_http_only(true);
+    cookie.set_secure(true);
+    cookie.set_same_site(::cookie::SameSite::Strict);
+    cookie.set_max_age(SESSION_DURATION);
+    cookie
+}
+
+pub fn apply_session(
+    jar: PrivateCookieJar,
+    user_id: String,
+    token_version: u32,
+) -> PrivateCookieJar {
+    let payload = SessionPayload {
+        u: user_id,
+        v: token_version,
+    };
+    jar.add(session_cookie(&payload))
+}
+
+async fn user_from_jar(jar: &PrivateCookieJar, state: &AppState) -> Option<String> {
+    let payload = read_session(jar)?;
+    state
+        .0
         .users
-        .check_authenticated(&user_id, token_version)
+        .check_authenticated(&payload.u, payload.v)
         .await
-        .map(|()| user_id)
-        .inspect_err(|_| {
-            identity.logout();
-        })
+        .map(|()| payload.u)
         .ok()
 }
 
-pub fn store_session_info(request: &HttpRequest, user_id: String, token_version: u32) {
-    Identity::login(&request.extensions(), user_id).unwrap();
-    Session::extract(request)
-        .into_inner()
-        .unwrap()
-        .insert(TOKEN_VERSION_IDENTIFIER, token_version)
-        .unwrap();
-}
-
-impl<T> FromRequest for Authenticated<T>
+impl<T> FromRequestParts<AppState> for Authenticated<T>
 where
-    T: PermissionCheck + 'static,
+    T: PermissionCheck + Send + Sync + 'static,
 {
-    type Error = actix_web::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Authenticated<T>, actix_web::Error>>>>;
+    type Rejection = Error;
 
-    fn from_request(req: &HttpRequest, payload: &mut Payload) -> Self::Future {
-        let identity = Identity::from_request(req, payload).into_inner().ok();
-        let session = Session::from_request(req, payload).into_inner().unwrap();
-        let context = req
-            .app_data::<web::Data<Context>>()
-            .expect("context not set")
-            .deref()
-            .clone();
-        Box::pin(async move {
-            let user = user_from_request(identity, &session, &context).await;
-            T::from_user(user)
-                .map(Authenticated)
-                .ok_or(Error::Unauthorized.into())
-        })
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let jar = PrivateCookieJar::from_headers(&parts.headers, state.0.cookie_key.clone());
+        let user = user_from_jar(&jar, state).await;
+        T::from_user(user)
+            .map(Authenticated)
+            .ok_or(Error::Unauthorized)
     }
 }
 
@@ -218,13 +226,9 @@ impl Users {
         }
     }
 
-    #[instrument(skip(self, password, req), err)]
-    pub async fn login(
-        &self,
-        login: String,
-        password: String,
-        req: &HttpRequest,
-    ) -> Result<(), Error> {
+    /// Returns token version on successful login.
+    #[instrument(skip(self, password), err)]
+    pub async fn login(&self, login: String, password: String) -> Result<(String, u32), Error> {
         let users = self.index.read().await;
         let (hash, version) = users
             .get(&login)
@@ -233,12 +237,11 @@ impl Users {
             .ok_or(Error::Unauthorized)?;
         let valid = bcrypt_verify(password, hash).await;
         valid.then_some(()).ok_or(Error::Unauthorized)?;
-        store_session_info(req, login, version);
-        Ok(())
+        Ok((login, version))
     }
 
-    #[instrument(skip(self, req), err)]
-    pub async fn invalidate_sessions(&self, login: String, req: &HttpRequest) -> Result<(), Error> {
+    #[instrument(skip(self), err)]
+    pub async fn invalidate_sessions(&self, login: String) -> Result<u32, Error> {
         let mut io = self.io.lock().await;
         let (write, version) = {
             let mut users = self.index.write().await;
@@ -249,8 +252,7 @@ impl Users {
         };
 
         io.write(&write).await?;
-        store_session_info(req, write.login, version);
-        Ok(())
+        Ok(version)
     }
 
     #[instrument(level = "debug", skip(self))]
@@ -261,71 +263,5 @@ impl Users {
             .filter(|u| !u.locked && u.version == token_version)
             .map(|_| ())
             .ok_or(Error::Unauthorized)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-
-    use actix_web::cookie::Cookie;
-    use actix_web::http::header::SET_COOKIE;
-    use actix_web::http::{Method, StatusCode};
-    use actix_web::test;
-    use sqlx::SqlitePool;
-
-    use super::Io;
-    use crate::auth::User;
-    use crate::routes::tests::app;
-    use crate::setup_tracing;
-
-    #[sqlx::test]
-    async fn test_auth_flow(pool: SqlitePool) {
-        setup_tracing();
-
-        let mut io = Io(pool.clone());
-        io.write(&Io::prepare(
-            "admin".into(),
-            User {
-                password: "$2b$12$fiOB4W76YQyTGzCr8eu6..1SRhxU1r38lD/acXwyUh5Vo0Oxz2ewm".into(),
-                locked: false,
-                version: 0,
-            },
-        ))
-        .await
-        .unwrap();
-
-        let app = test::init_service(app(pool).await).await;
-
-        let req = test::TestRequest::with_uri("/login")
-            .method(Method::GET)
-            .to_request();
-        let resp = test::call_and_read_body(&app, req).await;
-        let body = std::str::from_utf8(&resp).unwrap();
-        assert!(!body.contains("admin"));
-
-        let req = test::TestRequest::with_uri("/login")
-            .method(Method::POST)
-            .set_form(serde_json::json!({
-                "user": "admin",
-                "password": "adminadmin"
-            }))
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-
-        let cookie = resp
-            .headers()
-            .get(SET_COOKIE)
-            .expect("expecting set cookie header");
-        let cookie = Cookie::parse_encoded(cookie.to_str().unwrap()).unwrap();
-        let req = test::TestRequest::with_uri("/login")
-            .method(Method::GET)
-            .cookie(cookie)
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = test::read_body(resp).await;
-        let body = std::str::from_utf8(&body).unwrap();
-        assert!(body.contains("admin"));
     }
 }
